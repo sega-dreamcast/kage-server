@@ -211,11 +211,13 @@ private:
 		State state;
 		sysdata_t sysdata;
 		std::array<uint8_t, 18> gamedata;
+		bool fresh = false;	// gamedata not sent yet
 		result_t result;
 	};
 
 	void openNetdump();
 	void sendGameData(const std::error_code& ec);
+	bool allFresh() const;
 	PlayerState& getPlayerState(unsigned index);
 	void sendGameOver();
 
