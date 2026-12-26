@@ -1,0 +1,27 @@
+# Copy to kage.cfg in the folder the server is started from, or give the file's path
+# as the argument. Every setting is optional.
+
+# Discord webhook for notifications
+#DISCORD_WEBHOOK=https://discord.com/api/webhooks/...
+
+# Listen on this address only
+#BIND_ADDRESS=192.0.2.1
+
+# Host only these of bomberman, outtrigger and propeller
+#GAMES=outtrigger
+
+# Name of the Outtrigger lobby, up to 16 characters
+#OUTTRIGGER_LOBBY_NAME=My Lobby
+
+# The rest is only for Outtrigger so far. The other games keep a lobby of their own.
+
+# Master server that lists the lobby. Players must be able to reach this server at the
+# address it registers from. Host names work here and in ALLOWLIST. They are looked up
+# again every 30 seconds.
+#MASTER_SERVER=master.example.com:9092
+
+# Be the master server. It has a lobby of its own only if OUTTRIGGER_LOBBY_NAME is set.
+#MODE=master
+
+# On the master: only these servers can register. Anyone can if it isn't set.
+#ALLOWLIST=198.51.100.1,game.example.com

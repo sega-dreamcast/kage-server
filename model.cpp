@@ -20,6 +20,9 @@
 #include "discord.h"
 #include "log.h"
 #include <algorithm>
+#include <cstring>
+#include <random>
+#include <stdexcept>
 
 using namespace std::chrono_literals;
 
@@ -91,7 +94,7 @@ void Player::sendRel(Packet& packet, uint32_t seq)
 
 void Player::resendTimer(const std::error_code& ec)
 {
-	if (ec)
+	if (ec || handedOver)
 		return;
 	if (sendCount >= 5)
 	{
@@ -169,9 +172,9 @@ void Server::read()
 
 void BootstrapServer::start()
 {
-	bombermanServer.start();
-	outtriggerServer.start();
-	propellerServer.start();
+	for (LobbyServer *server : { bombermanServer.get(), (LobbyServer *)outtriggerServer.get(), propellerServer.get() })
+		if (server != nullptr)
+			server->start();
 	Server::start();
 }
 
@@ -207,12 +210,12 @@ void BootstrapServer::handlePacket(const uint8_t *data, size_t len)
 			}
 			*/
 			uint16_t port = OUTTRIGGER_PORT;
-			LobbyServer *server = &outtriggerServer;
+			LobbyServer *server = outtriggerServer.get();
 			std::string name;
 			if (!strcmp((const char *)&data[0x10], "BombermanOnline"))
 			{
 				port = BOMBERMAN_PORT;
-				server = &bombermanServer;
+				server = bombermanServer.get();
 				name = (const char *)&data[0x38];
 				auto sep = name.find('\1');
 				if (sep != std::string::npos)
@@ -222,12 +225,18 @@ void BootstrapServer::handlePacket(const uint8_t *data, size_t len)
 			else if (!strcmp((const char *)&data[0x10], "PropellerA"))
 			{
 				port = PROPELLERA_PORT;
-				server = &propellerServer;
+				server = propellerServer.get();
 				name = (const char *)&data[0x38];	// FIXME this is the game key but no user name
 			}
 			else {
 				// Outtrigger
 				name = (const char *)&data[0x10];
+			}
+
+			if (server == nullptr)
+			{
+				INFO_LOG(Game::None, "Login ignored: %.40s isn't hosted", (const char *)&data[0x10]);
+				break;
 			}
 
 			uint32_t tmpUserId = read32(data, 4);
@@ -293,7 +302,7 @@ void LobbyServer::startTimer()
 				INFO_LOG(game, "Player %s has timed out", player->getName().c_str());
 				timeouts.push_back(player);
 			}
-			else if (player->getRoom() == nullptr && player->getLastTimeSeen() + 30s >= Clock::now())
+			else if (!player->isHandedOver() && player->getRoom() == nullptr && player->getLastTimeSeen() + 30s >= Clock::now())
 			{
 				// Send a reliable NOP and expect an ack
 				Packet packet;
@@ -344,6 +353,11 @@ void LobbyServer::handlePacket(const uint8_t *data, size_t len)
 {
 	if (player == nullptr)
 	{
+		if (handleServerPacket(data, len))
+			return;
+		player = acceptPlayer(data, len);
+		if (player != nullptr)
+			return;
 		auto it = players.find(source);
 		if (it == players.end()) {
 			WARN_LOG(game, "Packet from unknown endpoint %s:%d ignored", source.address().to_string().c_str(), source.port());
@@ -377,18 +391,8 @@ void LobbyServer::handlePacket(const uint8_t *data, size_t len)
 		}
 	case Packet::REQ_QRY_LOBBIES:
 		{
-			replyPacket.init(Packet::REQ_QRY_LOBBIES);
+			writeLobbyList();
 			replyPacket.ack(read32(data, 8));
-			replyPacket.writeData(0u);
-			replyPacket.writeData(0u);
-			replyPacket.writeData((uint32_t)lobbies.size());
-			for (const Lobby& lobby : lobbies)
-			{
-				replyPacket.writeData(lobby.getName().c_str(), 0x10);
-				replyPacket.writeData(lobby.getPlayerCount());
-				replyPacket.writeData(lobby.getRoomCount());
-				replyPacket.writeData(lobby.getId());
-			}
 			break;
 		}
 	case Packet::REQ_CHG_USER_STATUS:
@@ -754,6 +758,24 @@ void LobbyServer::handlePacket(const uint8_t *data, size_t len)
 	}
 }
 
+void LobbyServer::writeLobbyList()
+{
+	replyPacket.init(Packet::REQ_QRY_LOBBIES);
+	replyPacket.writeData(0u);
+	replyPacket.writeData(0u);
+	replyPacket.writeData((uint32_t)std::count_if(lobbies.begin(), lobbies.end(),
+			[](const Lobby& lobby) { return lobby.isAvailable(); }));
+	for (const Lobby& lobby : lobbies)
+	{
+		if (!lobby.isAvailable())
+			continue;
+		replyPacket.writeData(lobby.getName().c_str(), 0x10);
+		replyPacket.writeData(lobby.getListedPlayerCount());
+		replyPacket.writeData(lobby.getListedRoomCount());
+		replyPacket.writeData(lobby.getId());
+	}
+}
+
 void LobbyServer::handlePacketDone()
 {
 	if (player != nullptr)
@@ -786,12 +808,414 @@ void LobbyServer::dump(const uint8_t* data, size_t len)
 		player->getRoom()->writeNetdump(data, len, source);
 }
 
+// Returns false if the player died, respawned or was teleported between the two states
+static bool sameMove(const uint8_t *previous, const uint8_t *newest)
+{
+	for (const uint8_t *state : { previous, newest })
+	{
+		// special values instead of the score
+		if ((state[8] >> 1) >= 0x7c)
+			return false;
+		// dead flag in the buttons
+		for (int i = 4; i < 8; i++)
+			if (state[i] & 0x80)
+				return false;
+	}
+	// position at offset 12
+	for (int i = 12; i < 18; i += 2)
+	{
+		int16_t distance = (int16_t)(read16(newest, i) - read16(previous, i));
+		if (distance > 1000 || distance < -1000)
+			return false;
+	}
+	return true;
+}
+
+// Takes an address or a name. Names get their addresses in resolve().
+bool OuttriggerServer::addHost(const std::string& host)
+{
+	std::error_code ec;
+	const auto address = asio::ip::make_address_v4(host, ec);
+	if (!ec)
+	{
+		hosts[host] = { address };
+		return true;
+	}
+	const std::string end = host.substr(host.rfind('.') + 1);
+	if (host.length() > 253 || !isalnum((uint8_t)host[0])
+			|| !std::all_of(host.begin(), host.end(), [](char c) { return isalnum((uint8_t)c) || c == '-' || c == '.'; })
+			|| end.find_first_not_of("0123456789") == std::string::npos)	// a mistyped address
+		return false;
+	hosts[host] = {};
+	return true;
+}
+
+// One name after another, and all again 30 s later. A name keeps its addresses if that fails.
+void OuttriggerServer::resolve(Hosts::iterator it)
+{
+	std::error_code ec;
+	while (it != hosts.end() && (asio::ip::make_address_v4(it->first, ec), !ec))
+		++it;
+	if (it == hosts.end())
+	{
+		resolveTimer.expires_after(30s);
+		resolveTimer.async_wait([this](const std::error_code& ec) {
+			if (!ec)
+				resolve(hosts.begin());
+		});
+		return;
+	}
+	resolver.async_resolve(asio::ip::udp::v4(), it->first, "", [this, it](const std::error_code& ec, asio::ip::udp::resolver::results_type results) {
+		if (ec == asio::error::operation_aborted)
+			return;
+		std::set<asio::ip::address> addresses;
+		for (const auto& result : results)
+			addresses.insert(result.endpoint().address());
+		if (ec || addresses.empty()) {
+			WARN_LOG(game, "Can't find the address of %s: %s", it->first.c_str(), ec.message().c_str());
+		}
+		else if (addresses != it->second)
+		{
+			it->second = addresses;
+			NOTICE_LOG(game, "%s is %s", it->first.c_str(), addresses.begin()->to_string().c_str());
+			if (hasMaster && addresses.count(master.address()) == 0)
+			{
+				master = { *addresses.begin(), masterPort };
+				masterSeen = {};
+			}
+		}
+		resolve(std::next(it));
+	});
+}
+
+bool OuttriggerServer::isAllowed(const asio::ip::address& address) const
+{
+	return hosts.empty() || std::any_of(hosts.begin(), hosts.end(),
+			[&](const auto& host) { return host.second.count(address) != 0; });
+}
+
+// The game treats some characters as colours and headings
+static bool isGoodName(const std::string& name)
+{
+	return !name.empty() && name.length() <= 16 && isalnum((uint8_t)name[0])
+			&& std::all_of(name.begin(), name.end(), [](char c) { return c >= ' ' && c <= '~'; });
+}
+
+OuttriggerServer::OuttriggerServer(uint16_t port, asio::io_context& io_context)
+	: LobbyServer(Game::Outtrigger, port, io_context), reportTimer(io_context), resolver(io_context), resolveTimer(io_context)
+{
+	const std::string mode = getConfig("MODE");
+	const std::string name = getConfig("OUTTRIGGER_LOBBY_NAME");
+	const std::string masterServer = getConfig("MASTER_SERVER");
+	const std::vector<std::string> allowed = getConfigList("ALLOWLIST");
+
+	if (!mode.empty() && mode != "master" && mode != "game")
+		throw std::runtime_error("MODE must be master or game");
+	isMaster = mode == "master";
+	hasMaster = !masterServer.empty();
+	if (isMaster && hasMaster)
+		throw std::runtime_error("a master can't have a MASTER_SERVER");
+	if (!isMaster && !allowed.empty())
+		throw std::runtime_error("ALLOWLIST is only for MODE=master");
+	if (hasMaster && name.empty())
+		throw std::runtime_error("OUTTRIGGER_LOBBY_NAME is needed with MASTER_SERVER");
+	if (!name.empty() && !isGoodName(name))
+		throw std::runtime_error("OUTTRIGGER_LOBBY_NAME must have 1 to 16 plain characters and start with a letter or digit");
+
+	if (isMaster || !name.empty())
+		lobbies.clear();
+	if (!name.empty())
+		addLobby(name);
+	if (hasMaster)
+	{
+		const auto colon = masterServer.find(':');
+		const std::string port = colon == std::string::npos ? "" : masterServer.substr(colon + 1);
+		if (port.empty() || port.length() > 5 || port.find_first_not_of("0123456789") != std::string::npos
+				|| std::stoi(port) == 0 || std::stoi(port) > 0xffff || !addHost(masterServer.substr(0, colon)))
+			throw std::runtime_error("MASTER_SERVER is not an address:port or name:port: '" + masterServer + "'");
+		masterPort = (uint16_t)std::stoi(port);
+		const auto& addresses = hosts.begin()->second;
+		if (!addresses.empty())
+			master = { *addresses.begin(), masterPort };
+	}
+	if (isMaster)
+	{
+		for (const std::string& host : allowed)
+			if (!addHost(host))
+				throw std::runtime_error("ALLOWLIST: not an address or name: '" + host + "'");
+		std::random_device random;
+		uint32_t key[4] { random(), random(), random(), random() };
+		Blowfish_Init(&codeKey, (uint8_t *)key, sizeof(key));
+		NOTICE_LOG(game, "Master server: %s, %s can register", name.empty() ? "listing only, no lobby of its own" : ("own lobby " + name).c_str(),
+				hosts.empty() ? "anyone" : "only the allowlist");
+	}
+	if (hasMaster || isMaster)
+		report();
+	if (std::any_of(hosts.begin(), hosts.end(), [](const auto& host) { return host.second.empty(); }))
+		resolve(hosts.begin());
+}
+
+// A server must send this back to be listed, so nobody can list somebody else's address
+uint32_t OuttriggerServer::addressCode(const asio::ip::udp::endpoint& endpoint)
+{
+	uint32_t left = endpoint.address().to_v4().to_uint();
+	uint32_t right = endpoint.port();
+	Blowfish_Encrypt(&codeKey, &left, &right);
+	return left;
+}
+
+void OuttriggerServer::report()
+{
+	if (master.port() != 0)
+	{
+		Packet packet;
+		packet.init((Packet::Command)ReportCommand);
+		packet.writeData(ReportMagic);
+		packet.writeData(lobbies[0].getPlayerCount());
+		packet.writeData(lobbies[0].getRoomCount());
+		packet.writeData(lobbies[0].getName().c_str(), 16);
+		packet.writeData(masterCode);
+		send(packet, master);
+	}
+	for (auto& [id, server] : gameServers)
+	{
+		Lobby *lobby = getLobby(id);
+		if (lobby->isAvailable() && server.lastReport + 5s < Clock::now())
+		{
+			WARN_LOG(game, "No reports from the server of lobby %s: hiding it", lobby->getName().c_str());
+			lobby->setUnavailable();
+		}
+	}
+	reportTimer.expires_after(1s);
+	reportTimer.async_wait([this](const std::error_code& ec) {
+		if (!ec)
+			report();
+	});
+}
+
+Lobby *OuttriggerServer::listServer(const std::string& name, uint32_t& status)
+{
+	status = NotAllowed;
+	if (!isAllowed(source.address()))
+		return nullptr;
+	status = BadName;
+	if (!isGoodName(name))
+		return nullptr;
+
+	uint32_t own = 0;
+	uint32_t longestGone = 0;
+	int sameAddress = 0;
+	for (const auto& [id, server] : gameServers)
+	{
+		if (server.endpoint == source)
+			own = id;
+		else if (getLobby(id)->isAvailable())
+			sameAddress += server.endpoint.address() == source.address();
+		// players may still have it in an old list before that
+		else if (server.lastReport + 5min < Clock::now()
+				&& (longestGone == 0 || server.lastReport < gameServers[longestGone].lastReport))
+			longestGone = id;
+	}
+	status = NameTaken;
+	for (const Lobby& lobby : lobbies)
+		if (lobby.isAvailable() && lobby.getId() != own && strcasecmp(lobby.getName().c_str(), name.c_str()) == 0)
+			return nullptr;
+	status = Full;
+	if (own == 0)
+	{
+		if (hosts.empty() && sameAddress >= MaxPerAddress)
+			return nullptr;
+		if (lobbies.size() < MaxLobbies)
+		{
+			addLobby("");
+			own = lobbies.back().getId();
+			lobbies.back().setUnavailable();
+		}
+		else if (longestGone != 0)
+			own = longestGone;
+		else
+			return nullptr;
+		gameServers[own].endpoint = source;
+	}
+	gameServers[own].lastReport = Clock::now();
+	status = Listed;
+	return getLobby(own);
+}
+
+bool OuttriggerServer::handleServerPacket(const uint8_t *data, size_t len)
+{
+	if (data[3] != ReportCommand || len < 0x14 || read32(data, 0x10) != ReportMagic)
+		return false;
+	if (hasMaster && source == master && len >= 0x1c)
+	{
+		static const char *Reasons[] { "listed", "checking our address", "we are not on its allowlist",
+			"it doesn't take the lobby's name", "the lobby's name is taken", "its list is full" };
+		const uint32_t status = read32(data, 0x14);
+		if (status != masterStatus && status < std::size(Reasons))
+			NOTICE_LOG(game, "Master: %s", Reasons[status]);
+		masterStatus = status;
+		masterCode = read32(data, 0x18);
+		masterSeen = Clock::now();
+	}
+	else if (isMaster && len >= 0x30)
+	{
+		uint32_t status = Unverified;
+		const uint32_t code = addressCode(source);
+		if (read32(data, 0x2c) == code)
+		{
+			const char *p = (const char *)&data[0x1c];
+			const std::string name(p, strnlen(p, 16));
+			Lobby *lobby = listServer(name, status);
+			if (lobby != nullptr)
+			{
+				if (!lobby->isAvailable())
+					NOTICE_LOG(game, "Listing lobby %s of %s:%d", name.c_str(), source.address().to_string().c_str(), source.port());
+				lobby->setReported(name, read32(data, 0x14), read32(data, 0x18));
+			}
+		}
+		// must stay smaller than the report: the source may be forged
+		Packet packet;
+		packet.init((Packet::Command)ReportCommand);
+		packet.writeData(ReportMagic);
+		packet.writeData(status);
+		packet.writeData(code);
+		send(packet, source);
+	}
+	return true;
+}
+
+// Tell the game to log in to another server. That one must answer the pending request: if
+// we did, the game would send its next ones here, and it only logs in with nothing to send.
+void OuttriggerServer::handOver(Player *player, const asio::ip::udp::endpoint& server, Packet::Command request, uint32_t lobbyId, uint32_t seq)
+{
+	replyPacket.init(Packet::RSP_LOGIN_SUCCESS);
+	replyPacket.ack(seq);
+	const int start = replyPacket.size;
+	replyPacket.writeData(player->getName().c_str(), 0x28);		// must match the login
+	replyPacket.writeData(server.address().to_v4().to_bytes().data(), 4);
+	replyPacket.writeData((uint32_t)server.port());
+	replyPacket.writeData((uint32_t)socket.local_endpoint().port());	// used until the login
+	replyPacket.writeData(HandoverSize);
+	replyPacket.writeData(0u);
+	// The game passes this on to the new server
+	replyPacket.writeData(HandoverMagic);
+	replyPacket.writeData((uint32_t)request);
+	replyPacket.writeData(lobbyId);
+	replyPacket.writeData(player->getId());			// the game keeps its first id
+	replyPacket.writeData(player->getUnrelSeq() + 1000);	// leaves room for replies until the login
+	replyPacket.writeData(player->getName().c_str(), 16);
+	while ((replyPacket.size - start) % 8 != 0)
+		replyPacket.writeData((uint8_t)0);
+
+	BLOWFISH_CTX ctx;
+	Blowfish_Init(&ctx, (uint8_t *)Key, strlen(Key));
+	for (int i = start; i < replyPacket.size; i += 8)
+	{
+		uint32_t left = read32(replyPacket.data, i);
+		uint32_t right = read32(replyPacket.data, i + 4);
+		Blowfish_Encrypt(&ctx, &left, &right);
+		write32(replyPacket.data, i, left);
+		write32(replyPacket.data, i + 4, right);
+	}
+	player->setHandedOver();
+	INFO_LOG(game, "Sending player %s [%x] to %s:%d", player->getName().c_str(), player->getId(),
+			server.address().to_string().c_str(), server.port());
+}
+
+Player *OuttriggerServer::acceptPlayer(const uint8_t *data, size_t len)
+{
+	if ((!hasMaster && !isMaster) || data[3] != Packet::REQ_LOBBY_LOGIN || len < 0x38 + HandoverSize
+			|| read32(data, 0x34) != HandoverSize || read32(data, 0x38) != HandoverMagic)
+		return nullptr;
+	const uint32_t request = read32(data, 0x3c);
+	const uint32_t lobbyId = read32(data, 0x40);
+	const uint32_t playerId = read32(data, 0x44);
+	const char *name = (const char *)&data[0x4c];
+
+	bool idInUse = false;
+	for (const auto& [endpoint, other] : players)
+		if (endpoint != source && other->getId() == playerId && !other->isHandedOver())
+			idInUse = true;
+
+	Player *player = new Player(*this, source, playerId, io_context);
+	player->setName(std::string(name, strnlen(name, 16)));
+	player->setUnrelSeq(read32(data, 0x48));
+	if (idInUse)
+	{
+		WARN_LOG(game, "Player %s refused: id %x is in use", player->getName().c_str(), playerId);
+		delete player;
+		return nullptr;
+	}
+	addPlayer(player);
+
+	replyPacket.init(Packet::RSP_LOGIN_SUCCESS2);
+	replyPacket.writeData((uint32_t)socket.local_endpoint().port());
+	replyPacket.writeData(0u);
+	replyPacket.writeData(playerId);
+
+	// the request the other server got
+	if (request == Packet::REQ_QRY_LOBBIES) {
+		writeLobbyList();
+	}
+	else if (request == Packet::REQ_LEAVE_LOBBY_ROOM)
+	{
+		replyPacket.respOK(Packet::REQ_LEAVE_LOBBY_ROOM);
+		replyPacket.flags |= Packet::FLAG_LOBBY;
+	}
+	else if (request == Packet::REQ_JOIN_LOBBY_ROOM && hasMaster)
+	{
+		lobbies[0].addPlayer(player);
+		replyPacket.respOK(Packet::REQ_JOIN_LOBBY_ROOM);
+		replyPacket.writeData(lobbyId);		// the master's: the game checks it
+		replyPacket.flags |= Packet::FLAG_LOBBY;
+
+		relayPacket.init(Packet::REQ_JOIN_LOBBY_ROOM);
+		relayPacket.flags |= Packet::FLAG_LOBBY;
+		relayPacket.writeData(player->getName().c_str(), 0x10);
+		relayPacket.writeData(playerId);
+		relayPacket.writeData(0u);	// controllers
+	}
+	return player;
+}
+
 bool OuttriggerServer::handlePacket(Player *player, const uint8_t *data, size_t len)
 {
 	uint16_t flags = read16(data, 0);
 	if (flags & Packet::FLAG_ACK)
 		player->ackRUdp(read32(data, 0xc));
 
+	const Packet::Command command = (Packet::Command)data[3];
+	const uint32_t seq = read32(data, 8);
+	if (command == Packet::REQ_JOIN_LOBBY_ROOM && (flags & Packet::FLAG_LOBBY))
+	{
+		const uint32_t lobbyId = read32(data, 0x10);
+		auto it = gameServers.find(lobbyId);
+		if (it != gameServers.end())
+		{
+			if (getLobby(lobbyId)->isAvailable()) {
+				handOver(player, it->second.endpoint, command, lobbyId, seq);
+			}
+			else
+			{
+				// the game would be stuck with the address of a dead server
+				WARN_LOG(game, "%s join lobby failed: the server of lobby %x is down", player->getName().c_str(), lobbyId);
+				replyPacket.respFailed(Packet::REQ_JOIN_LOBBY_ROOM);
+				replyPacket.writeData(8u);	// as for an unknown lobby
+				replyPacket.flags |= Packet::FLAG_LOBBY;
+				replyPacket.ack(seq);
+			}
+			return true;
+		}
+	}
+	// Only the master has the whole list
+	if (isMasterUp() && ((command == Packet::REQ_LEAVE_LOBBY_ROOM && (flags & Packet::FLAG_LOBBY))
+			|| command == Packet::REQ_QRY_LOBBIES))
+	{
+		if (player->getLobby() != nullptr)
+			player->getLobby()->removePlayer(player);
+		handOver(player, master, command, 0, seq);
+		return true;
+	}
 	if (data[3] != Packet::REQ_GAME_DATA)
 		return false;
 
@@ -891,7 +1315,17 @@ bool OuttriggerServer::handlePacket(Player *player, const uint8_t *data, size_t 
 			}
 			Room *room = player->getRoom();
 			if (room != nullptr)
-				room->setGameData(player, &data[0x12]);
+			{
+				// previous state at offset 0x12, newest at 0x24
+				const uint8_t *previous = &data[0x12];
+				const uint8_t *newest = len >= 0x36 ? &data[0x24] : previous;
+				std::array<uint8_t, 18> state;
+				memcpy(state.data(), newest, state.size());
+				// the game replays the buttons from this position, so send where they started
+				if (sameMove(previous, newest))
+					memcpy(&state[10], &previous[10], 8);
+				room->setGameData(player, state.data());
+			}
 			break;
 		}
 
@@ -1144,6 +1578,17 @@ Room::PlayerState& Room::getPlayerState(unsigned index)
 	abort();
 }
 
+// Max time to wait for the state of all players
+static constexpr auto MAX_STATE_WAIT = 100ms;
+
+bool Room::allFresh() const
+{
+	for (const PlayerState& state : playerState)
+		if (!state.fresh && state.state != PlayerState::Gone)
+			return false;
+	return true;
+}
+
 void Room::setGameData(const Player *player, const uint8_t *data)
 {
 	int i = getPlayerIndex(player);
@@ -1151,7 +1596,9 @@ void Room::setGameData(const Player *player, const uint8_t *data)
 		return;
 	PlayerState& state = getPlayerState(i);
 	memcpy(state.gamedata.data(), data, state.gamedata.size());
-	if (roomState == SyncStarted)
+	state.fresh = true;
+	if (roomState == SyncStarted
+			|| ((roomState == InGame || roomState == GameOver) && allFresh()))
 		sendGameData({});
 	// 114 seems to be the max score you can have in game.
 	// However the correct score is displayed on the result screen.
@@ -1175,19 +1622,23 @@ void Room::sendGameData(const std::error_code& ec)
 	Packet packet;
 	packet.init(Packet::REQ_CHAT);
 	packet.writeData(getNextFrame());
-	for (const PlayerState& state : playerState)
+	for (PlayerState& state : playerState)
+	{
 		packet.writeData(state.gamedata.data(), state.gamedata.size());
+		state.fresh = false;
+	}
 	Player::sendToAll(packet, players);
 
-	// send game data every 66.667 ms (4 frames) like the game does
-	if (roomState == SyncStarted) {
-		timer.expires_after(66667us);
+	if (roomState == SyncStarted)
 		roomState = InGame;
-	}
-	else {
-		timer.expires_at(timer.expiry() + 66667us);
-	}
-	timer.async_wait(std::bind(&Room::sendGameData, this, asio::placeholders::error));
+	// normally sent before that, when all players have sent a new state (every 4 frames)
+	timer.expires_after(MAX_STATE_WAIT);
+	timer.async_wait([this](const std::error_code& ec) {
+		// ignore if the timer has been restarted in the meantime
+		if (!ec && Clock::now() < timer.expiry())
+			return;
+		sendGameData(ec);
+	});
 }
 
 void Room::sendGameOver()

@@ -24,7 +24,13 @@
 #include <array>
 #include <deque>
 #include <map>
+#include <memory>
+#include <random>
+#include <set>
 #include <chrono>
+extern "C" {
+#include "blowfish.h"
+}
 
 class Player;
 class Room;
@@ -82,6 +88,21 @@ public:
 	uint32_t getUnrelSeqAndInc() {
 		return unrelSeq++;
 	}
+	uint32_t getUnrelSeq() const {
+		return unrelSeq;
+	}
+	// The game ignores numbers below the last it got, also from a new server
+	void setUnrelSeq(uint32_t seq) {
+		unrelSeq = seq;
+	}
+
+	// Send nothing unasked after this: the game doesn't check which server it is from
+	void setHandedOver() {
+		handedOver = true;
+	}
+	bool isHandedOver() const {
+		return handedOver;
+	}
 
 	void notifyRoomOnAck() {
 		waitingForSeq = relSeq;
@@ -116,6 +137,7 @@ private:
 	std::deque<std::pair<uint32_t, Packet>> relQueue;
 	asio::steady_timer timer;
 	int sendCount = 0;
+	bool handedOver = false;
 };
 
 class Room
@@ -211,11 +233,13 @@ private:
 		State state;
 		sysdata_t sysdata;
 		std::array<uint8_t, 18> gamedata;
+		bool fresh = false;	// gamedata not sent yet
 		result_t result;
 	};
 
 	void openNetdump();
 	void sendGameData(const std::error_code& ec);
+	bool allFresh() const;
 	PlayerState& getPlayerState(unsigned index);
 	void sendGameOver();
 
@@ -282,6 +306,25 @@ public:
 	uint32_t getRoomCount() const {
 		return (uint32_t)rooms.size();
 	}
+	// For a lobby on another server
+	void setReported(const std::string& name, uint32_t players, uint32_t rooms) {
+		this->name = name;
+		reportedPlayers = players;
+		reportedRooms = rooms;
+		remote = available = true;
+	}
+	void setUnavailable() {
+		available = false;
+	}
+	bool isAvailable() const {
+		return available;
+	}
+	uint32_t getListedPlayerCount() const {
+		return remote ? reportedPlayers : getPlayerCount();
+	}
+	uint32_t getListedRoomCount() const {
+		return remote ? reportedRooms : getRoomCount();
+	}
 	Room *getRoom(uint32_t id) const;
 	std::vector<Room *> getRooms() const;
 	Room *addRoom(const std::string& name, uint32_t attributes, Player *owner, asio::io_context& io_context);
@@ -294,6 +337,10 @@ private:
 	std::vector<Player *> players;
 	std::map<uint32_t, Room *> rooms;
 	uint32_t nextRoomId = 0x2001;
+	bool remote = false;
+	bool available = true;
+	uint32_t reportedPlayers = 0;
+	uint32_t reportedRooms = 0;
 };
 
 class Server
@@ -303,7 +350,7 @@ public:
 
 	Server(uint16_t port, asio::io_context& io_context)
 		: io_context(io_context),
-		  socket(io_context, asio::ip::udp::endpoint(asio::ip::udp::v4(), port))
+		  socket(io_context, asio::ip::udp::endpoint(bindAddress(), port))
 	{
 		asio::socket_base::reuse_address option(true);
 		socket.set_option(option);
@@ -341,7 +388,7 @@ public:
 		uint32_t id = (uint32_t)(lobbies.size() + LOBBY_ID_BASE);
 		lobbies.emplace_back(*this, id, name);
 	}
-	Lobby *getLobby(uint32_t id)
+	virtual Lobby *getLobby(uint32_t id)
 	{
 		id -= LOBBY_ID_BASE;
 		if (id >= lobbies.size())
@@ -364,7 +411,15 @@ protected:
 	virtual bool handlePacket(Player *player, const uint8_t *data, size_t len) {
 		return false;
 	}
+	// A player sent here by another server, or nullptr
+	virtual Player *acceptPlayer(const uint8_t *data, size_t len) {
+		return nullptr;
+	}
+	virtual bool handleServerPacket(const uint8_t *data, size_t len) {
+		return false;
+	}
 	void startTimer();
+	void writeLobbyList();
 
 	std::vector<Lobby> lobbies;
 	using PlayerMap = std::map<asio::ip::udp::endpoint, Player *>;
@@ -380,22 +435,79 @@ protected:
 class OuttriggerServer : public LobbyServer
 {
 public:
-	OuttriggerServer(uint16_t port, asio::io_context& io_context)
-		: LobbyServer(Game::Outtrigger, port, io_context) {}
+	OuttriggerServer(uint16_t port, asio::io_context& io_context);
+	Lobby *getLobby(uint32_t id) override {
+		// the game may know our only lobby by the id the master gave it
+		return hasMaster ? &lobbies[0] : LobbyServer::getLobby(id);
+	}
 
 protected:
 	bool handlePacket(Player *player, const uint8_t *data, size_t len) override;
+	Player *acceptPlayer(const uint8_t *data, size_t len) override;
+	bool handleServerPacket(const uint8_t *data, size_t len) override;
+
+private:
+	void handOver(Player *player, const asio::ip::udp::endpoint& server, Packet::Command request, uint32_t lobbyId, uint32_t seq);
+	void report();
+	Lobby *listServer(const std::string& name, uint32_t& status);
+	uint32_t addressCode(const asio::ip::udp::endpoint& endpoint);
+	using Hosts = std::map<std::string, std::set<asio::ip::address>>;
+	bool addHost(const std::string& host);
+	void resolve(Hosts::iterator it);
+	bool isAllowed(const asio::ip::address& address) const;
+	bool isMasterUp() const {
+		return hasMaster && masterStatus == Listed && masterSeen + std::chrono::seconds(5) >= Clock::now();
+	}
+
+	struct GameServer
+	{
+		asio::ip::udp::endpoint endpoint;
+		time_point lastReport;
+	};
+	// On the master, by lobby id
+	std::map<uint32_t, GameServer> gameServers;
+	bool isMaster = false;
+	BLOWFISH_CTX codeKey;
+	// On the other servers
+	bool hasMaster = false;
+	asio::ip::udp::endpoint master;		// port 0 until its name is resolved
+	uint16_t masterPort = 0;
+	time_point masterSeen;
+	uint32_t masterStatus = Unverified;
+	uint32_t masterCode = 0;
+	asio::steady_timer reportTimer;
+	// The master's ALLOWLIST, or the host in MASTER_SERVER, with their addresses
+	Hosts hosts;
+	asio::ip::udp::resolver resolver;
+	asio::steady_timer resolveTimer;
+	static constexpr uint8_t ReportCommand = 0x7f;
+	static constexpr uint32_t ReportMagic = 0x4b41474e;
+	enum Status : uint32_t { Listed, Unverified, NotAllowed, BadName, NameTaken, Full };
+	static constexpr size_t MaxLobbies = 10;
+	static constexpr int MaxPerAddress = 3;		// without an allowlist
+	static constexpr const char *Key = "reggirttuO";
+	static constexpr uint32_t HandoverMagic = 0x4b414745;
+	static constexpr uint32_t HandoverSize = 36;
 };
 
 class BootstrapServer : public Server
 {
 public:
 	BootstrapServer(uint16_t port, asio::io_context& io_context)
-		: Server(port, io_context),
-		  bombermanServer(Game::Bomberman, BOMBERMAN_PORT, io_context),
-		  outtriggerServer(OUTTRIGGER_PORT, io_context),
-		  propellerServer(Game::PropellerA, PROPELLERA_PORT, io_context)
+		: Server(port, io_context)
 	{
+		if (isHosted(Game::Bomberman))
+			bombermanServer = std::make_unique<LobbyServer>(Game::Bomberman, BOMBERMAN_PORT, io_context);
+		if (isHosted(Game::Outtrigger))
+			outtriggerServer = std::make_unique<OuttriggerServer>(OUTTRIGGER_PORT, io_context);
+		else if (!getConfig("MODE").empty() || !getConfig("MASTER_SERVER").empty())
+			throw std::runtime_error("MODE and MASTER_SERVER are only for Outtrigger, which isn't in GAMES");
+		if (isHosted(Game::PropellerA))
+			propellerServer = std::make_unique<LobbyServer>(Game::PropellerA, PROPELLERA_PORT, io_context);
+		// Players keep their id on other servers, so it must differ from those given there
+		// and before a restart
+		if (getConfig("MODE") == "master" || !getConfig("MASTER_SERVER").empty())
+			nextUserId = 0x10000000 + std::random_device()() % 0x60000000;
 	}
 
 	void start();
@@ -404,9 +516,10 @@ private:
 	void handlePacket(const uint8_t *data, size_t len) override;
 
 	uint32_t nextUserId = 0x1001;
-	LobbyServer bombermanServer;
-	OuttriggerServer outtriggerServer;
-	LobbyServer propellerServer;
+	// null if not hosted
+	std::unique_ptr<LobbyServer> bombermanServer;
+	std::unique_ptr<OuttriggerServer> outtriggerServer;
+	std::unique_ptr<LobbyServer> propellerServer;
 	static constexpr uint16_t BOMBERMAN_PORT = 9091;
 	static constexpr uint16_t OUTTRIGGER_PORT = 9092;
 	static constexpr uint16_t PROPELLERA_PORT = 9093;

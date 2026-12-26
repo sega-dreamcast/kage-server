@@ -216,7 +216,7 @@ public:
 	AuthAcceptor(asio::io_context& io_context)
 		: io_context(io_context),
 		  acceptor(asio::ip::tcp::acceptor(io_context,
-				asio::ip::tcp::endpoint(asio::ip::tcp::v4(), 20200)))
+				asio::ip::tcp::endpoint(bindAddress(), 20200)))
 	{
 		asio::socket_base::reuse_address option(true);
 		acceptor.set_option(option);
