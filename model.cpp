@@ -786,6 +786,29 @@ void LobbyServer::dump(const uint8_t* data, size_t len)
 		player->getRoom()->writeNetdump(data, len, source);
 }
 
+// Returns false if the player died, respawned or was teleported between the two states
+static bool sameMove(const uint8_t *previous, const uint8_t *newest)
+{
+	for (const uint8_t *state : { previous, newest })
+	{
+		// special values instead of the score
+		if ((state[8] >> 1) >= 0x7c)
+			return false;
+		// dead flag in the buttons
+		for (int i = 4; i < 8; i++)
+			if (state[i] & 0x80)
+				return false;
+	}
+	// position at offset 12
+	for (int i = 12; i < 18; i += 2)
+	{
+		int16_t distance = (int16_t)(read16(newest, i) - read16(previous, i));
+		if (distance > 1000 || distance < -1000)
+			return false;
+	}
+	return true;
+}
+
 bool OuttriggerServer::handlePacket(Player *player, const uint8_t *data, size_t len)
 {
 	uint16_t flags = read16(data, 0);
@@ -891,7 +914,17 @@ bool OuttriggerServer::handlePacket(Player *player, const uint8_t *data, size_t 
 			}
 			Room *room = player->getRoom();
 			if (room != nullptr)
-				room->setGameData(player, &data[0x12]);
+			{
+				// previous state at offset 0x12, newest at 0x24
+				const uint8_t *previous = &data[0x12];
+				const uint8_t *newest = len >= 0x36 ? &data[0x24] : previous;
+				std::array<uint8_t, 18> state;
+				memcpy(state.data(), newest, state.size());
+				// the game replays the buttons from this position, so send where they started
+				if (sameMove(previous, newest))
+					memcpy(&state[10], &previous[10], 8);
+				room->setGameData(player, state.data());
+			}
 			break;
 		}
 
@@ -1144,6 +1177,17 @@ Room::PlayerState& Room::getPlayerState(unsigned index)
 	abort();
 }
 
+// Max time to wait for the state of all players
+static constexpr auto MAX_STATE_WAIT = 100ms;
+
+bool Room::allFresh() const
+{
+	for (const PlayerState& state : playerState)
+		if (!state.fresh && state.state != PlayerState::Gone)
+			return false;
+	return true;
+}
+
 void Room::setGameData(const Player *player, const uint8_t *data)
 {
 	int i = getPlayerIndex(player);
@@ -1151,7 +1195,9 @@ void Room::setGameData(const Player *player, const uint8_t *data)
 		return;
 	PlayerState& state = getPlayerState(i);
 	memcpy(state.gamedata.data(), data, state.gamedata.size());
-	if (roomState == SyncStarted)
+	state.fresh = true;
+	if (roomState == SyncStarted
+			|| ((roomState == InGame || roomState == GameOver) && allFresh()))
 		sendGameData({});
 	// 114 seems to be the max score you can have in game.
 	// However the correct score is displayed on the result screen.
@@ -1175,19 +1221,23 @@ void Room::sendGameData(const std::error_code& ec)
 	Packet packet;
 	packet.init(Packet::REQ_CHAT);
 	packet.writeData(getNextFrame());
-	for (const PlayerState& state : playerState)
+	for (PlayerState& state : playerState)
+	{
 		packet.writeData(state.gamedata.data(), state.gamedata.size());
+		state.fresh = false;
+	}
 	Player::sendToAll(packet, players);
 
-	// send game data every 66.667 ms (4 frames) like the game does
-	if (roomState == SyncStarted) {
-		timer.expires_after(66667us);
+	if (roomState == SyncStarted)
 		roomState = InGame;
-	}
-	else {
-		timer.expires_at(timer.expiry() + 66667us);
-	}
-	timer.async_wait(std::bind(&Room::sendGameData, this, asio::placeholders::error));
+	// normally sent before that, when all players have sent a new state (every 4 frames)
+	timer.expires_after(MAX_STATE_WAIT);
+	timer.async_wait([this](const std::error_code& ec) {
+		// ignore if the timer has been restarted in the meantime
+		if (!ec && Clock::now() < timer.expiry())
+			return;
+		sendGameData(ec);
+	});
 }
 
 void Room::sendGameOver()
